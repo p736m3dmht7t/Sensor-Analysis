@@ -7,6 +7,7 @@
 
 import numpy as np
 from astropy.io import fits
+from astropy.stats import sigma_clip
 from pathlib import Path
 import matplotlib
 matplotlib.use('Agg')
@@ -22,7 +23,7 @@ warnings.filterwarnings("ignore")
 # ====================== CONFIG ======================
 CAMERA_DESCRIPTION = "ZWO ASI183MM Pro S/N 262d950d2d010900 - Dark Current Characterization"
 ROOT_DIR = Path(r"D:/Astrophotography/Dark Library")
-TEMPS = ["-10.00c", "-20.00c"]
+TEMPS = ["0.00c", "-10.00c", "-20.00c"]
 TIMES = ["0.00s", "1.00s", "2.00s", "5.00s", "10.00s", "20.00s", "50.00s", "100.00s", "200.00s", "500.00s"]
 SIGMA = 3.0
 SIGMA_LOW = 3.0          # low-side clip (keep tight to reject cosmic rays / cold pixels)
@@ -51,13 +52,13 @@ def process_pair(d1, d2):
     Diff = d1v - d2v
 
     # Asymmetric sigma-clipped mean on full frame for S
-    clipped_S, _, _ = sigmaclip(S, low=SIGMA_LOW, high=SIGMA_HIGH)
-    mean_S = np.mean(clipped_S)
+    clipped_S = sigma_clip(S, sigma_lower=SIGMA_LOW, sigma_upper=SIGMA_HIGH, maxiters=None, masked=True, copy=False)
+    mean_S = np.ma.mean(clipped_S)
 
     # Asymmetric sigma-clipped variance on full frame for Diff
     # Note: Diff is symmetric around 0, so symmetric clipping is fine here.
-    clipped_Diff, _, _ = sigmaclip(Diff, low=SIGMA_HIGH, high=SIGMA_HIGH)
-    var_Diff = np.var(clipped_Diff, ddof=1)
+    clipped_Diff = sigma_clip(Diff, sigma=SIGMA_HIGH, maxiters=None, masked=True, copy=False)
+    var_Diff = np.ma.var(clipped_Diff, ddof=1)
 
     return mean_S, var_Diff
 
@@ -202,7 +203,7 @@ with tqdm(total=total_pairs, desc="Processing image pairs", unit="pair",
 fig, axs = plt.subplots(1, 2, figsize=(16, 9))
 
 # Left: Signal vs Time (both temps)
-colors = {'-10.00c': 'tab:blue', '-20.00c': 'tab:orange'}
+colors = {'0.00c': 'tab:red','-10.00c': 'tab:blue', '-20.00c': 'tab:orange'}
 for temp in TEMPS:
     d = signal_data[temp]
     axs[0].errorbar(d['times'], d['means'], yerr=d['sem'], fmt='o',
@@ -242,7 +243,7 @@ plt.tight_layout(rect=[0, 0.20, 1, 0.94])
 
 # ====================== ON-PLOT STATS FOOTER ======================
 # Two boxes, one per temperature, side by side under the plots.
-col_x = {'-10.00c': 0.06, '-20.00c': 0.54}
+col_x = {'0.00c': 0.06, '-10.00c': 0.54, '-20.00c': 1.12}
 
 for temp in TEMPS:
     ds = signal_data[temp]
