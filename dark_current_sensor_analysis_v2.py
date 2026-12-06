@@ -2,15 +2,35 @@
 # dark_current_sensor_analysis_v2.py
 # John Phillips
 # john.d.phillips@comcast.net
-# 2026-12-05  (v2 of dark_current_sensor_analysis.py, 2026-05-15)
+# 2026-12-06  (v2 of dark_current_sensor_analysis.py, 2026-05-15)
 #
 # Changes from v1:
-#   - Stats footer boxes are now spaced evenly across the figure for however
-#     many temperatures are in TEMPS (the -20.00c box was placed off the page).
-#   - Comments and messages no longer say "two/both temperatures".
-#   - New output: dark_current_table_<date>.csv, a table of sensor temperature,
-#     exposure length and dark current per exposure (e-/pixel) for use when
-#     writing a dark current keyword into science image FITS headers.
+#   - Exposures below 1.0 s are no longer used anywhere. The ASI183MM Pro
+#     firmware reads the chip differently below 1.0 s (0-0.999968 s give one
+#     consistent result, >= 1.0 s another), so mixing them distorts the fits.
+#     TIMES still lists every folder in the library; only exposures at or above
+#     READOUT_MODE_MIN_S are loaded. The dark-rate fit, bias (now the t = 0
+#     intercept of the >= 1 s data), gain fit and table all use >= 1 s only.
+#   - Gain fit: the old "bias-corrected signal > 0.1 ADU" filter, which was
+#     there to drop the 0 s points, is removed so the 1 s and 2 s points count.
+#   - New output dark_current_table_<date>.csv: MEASURED dark current per
+#     exposure (e-/pixel) for each sensor temperature and exposure, for use when
+#     writing a dark current FITS keyword (e.g. DARKCUR, which AstroImageJ can
+#     read as "dark current per exposure [e-/pix]"). No FITS files are touched.
+#         DC_e(T, t) = gain(T)^2 * ( mean[var(Diff)/2](t) - RN_ref(T) )
+#     var(Diff)/2 is in ADU^2; times gain^2 (e-/ADU)^2 gives e-^2, which for
+#     Poisson dark signal equals dark electrons per pixel. RN_ref is the read-
+#     noise variance of the >= 1 s readout: the t = 0 intercept of a weighted
+#     straight line through mean[var(Diff)/2] at 1-10 s (RN_FIT_MAX_S), where
+#     dark current is tiny and linear. That line only sets the read-noise level;
+#     each table value is a measured variance minus that level. The table has a
+#     1-sigma column that includes the reference's uncertainty. Values are
+#     written as measured (short exposures can come out slightly negative).
+#   - Console prints the measured table per temperature and flags negative
+#     values and values under 2 sigma.
+#   - Stats footer boxes are spaced evenly for however many temperatures are in
+#     TEMPS (the -20.00c box was placed off the page), and comments/messages no
+#     longer say "two/both temperatures".
 ###
 
 import numpy as np
@@ -39,6 +59,13 @@ SIGMA_LOW = 3.0          # low-side clip (keep tight to reject cosmic rays / col
 SIGMA_HIGH = 5.0         # high-side clip (loose, to preserve hot-pixel fat right tail)
 SATURATION_ADU = 65504   # pixels at or above this are considered saturated
 ITERS = 5
+# The ASI183MM Pro firmware uses a different readout below 1.0 s, so only
+# exposures at or above READOUT_MODE_MIN_S are loaded and analyzed.
+READOUT_MODE_MIN_S = 1.0
+ANALYSIS_TIMES = [t for t in TIMES if float(t[:-1]) >= READOUT_MODE_MIN_S]
+# Read noise (in the >= 1 s readout) is the t = 0 intercept of a weighted line
+# through mean[var(Diff)/2] for exposures READOUT_MODE_MIN_S..RN_FIT_MAX_S.
+RN_FIT_MAX_S = 10.0
 
 # Date for filename
 today_str = datetime.now().strftime("%Y-%m-%d")
@@ -87,9 +114,10 @@ def weighted_linear_fit(x, y, yerr):
 results = {}
 signal_data = {}   # For combined plotting
 variance_data = {} # For combined plotting
+measured_dc = {}   # Measured dark current per exposure, for the CSV table
 
-total_pairs = len(TEMPS) * len(TIMES) * 50
-print(f"Starting analysis — {len(TEMPS)} temperatures × {len(TIMES)} exposures × 50 pairs = {total_pairs} pairs total\n")
+total_pairs = len(TEMPS) * len(ANALYSIS_TIMES) * 50
+print(f"Starting analysis — {len(TEMPS)} temperatures × {len(ANALYSIS_TIMES)} exposures (>= {READOUT_MODE_MIN_S:g} s) × 50 pairs = {total_pairs} pairs total\n")
 
 with tqdm(total=total_pairs, desc="Processing image pairs", unit="pair",
           bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]") as pbar:
@@ -100,7 +128,7 @@ with tqdm(total=total_pairs, desc="Processing image pairs", unit="pair",
         var_Diff_dict = {}
         t_values = []
 
-        for t_str in TIMES:
+        for t_str in ANALYSIS_TIMES:
             t = float(t_str[:-1])
             t_values.append(t)
             folder = ROOT_DIR / temp / "DARK" / "Dark" / t_str
@@ -133,7 +161,7 @@ with tqdm(total=total_pairs, desc="Processing image pairs", unit="pair",
 
         print(f"\nDark Current Fit ({temp}):")
         print(f"  Dark rate = {slope_dc:.5f} ± {slope_err:.5f} ADU/s/pixel")
-        print(f"  Bias      = {bias:.3f} ± {bias_err:.3f} ADU")
+        print(f"  Bias      = {bias:.3f} ± {bias_err:.3f} ADU  (t = 0 intercept of >= {READOUT_MODE_MIN_S:g} s data)")
 
         # Store for plotting (now includes uncertainties for on-plot stats)
         signal_data[temp] = {
@@ -168,9 +196,8 @@ with tqdm(total=total_pairs, desc="Processing image pairs", unit="pair",
         vn_arr = np.array(var_norm)
         vn_err = np.array(var_norm_err)
 
-        mask = bc_arr > 0.1
         slope_gain, rn_var, sg_err, rn_err, chi2_gain = weighted_linear_fit(
-            bc_arr[mask], vn_arr[mask], vn_err[mask])
+            bc_arr, vn_arr, vn_err)
 
         gain = 1.0 / slope_gain
         gain_err = sg_err / (slope_gain ** 2)
@@ -207,6 +234,41 @@ with tqdm(total=total_pairs, desc="Processing image pairs", unit="pair",
             'rn_e': read_noise_e,
             'rn_e_err': read_noise_e_err,
         }
+
+        # === Measured dark current per exposure (from frame-pair difference variance) ===
+        long_t = list(t_values)   # already >= READOUT_MODE_MIN_S
+        rn_fit_t = [t for t in long_t if t <= RN_FIT_MAX_S]
+        if len(rn_fit_t) < 2:
+            raise ValueError(f"Need at least 2 exposures between {READOUT_MODE_MIN_S}s and "
+                             f"{RN_FIT_MAX_S}s to find the read-noise reference.")
+        vn_mean = {}
+        vn_sem = {}
+        for t in long_t:
+            vn_all = var_Diff_dict[t] / 2.0
+            vn_mean[t] = np.mean(vn_all)
+            vn_sem[t] = np.std(vn_all, ddof=1) / np.sqrt(len(vn_all))
+        _, vn_ref, _, vn_ref_err, _ = weighted_linear_fit(
+            np.array(rn_fit_t),
+            np.array([vn_mean[t] for t in rn_fit_t]),
+            np.array([vn_sem[t] for t in rn_fit_t]))
+        print(f"Read-noise reference ({temp}, >= {READOUT_MODE_MIN_S:g} s readout): "
+              f"var(Diff)/2 = {vn_ref:.3f} ± {vn_ref_err:.3f} ADU^2 "
+              f"(RN = {np.sqrt(max(vn_ref, 0)) * gain:.3f} e- rms)")
+        measured = []
+        for t in long_t:
+            dc_e = gain ** 2 * (vn_mean[t] - vn_ref)
+            dc_e_err = gain ** 2 * np.sqrt(vn_sem[t] ** 2 + vn_ref_err ** 2)
+            measured.append((t, dc_e, dc_e_err))
+        measured_dc[temp] = measured
+
+        print(f"Measured dark current per exposure ({temp}), from var(Diff)/2 minus read-noise reference:")
+        for t, dc_e, dc_e_err in measured:
+            flag = ""
+            if dc_e < 0:
+                flag = "  <-- NEGATIVE (below read-noise reference)"
+            elif abs(dc_e) < 2 * dc_e_err:
+                flag = "  <-- less than 2 sigma, not significant"
+            print(f"  {t:6.2f}s : {dc_e:9.4f} ± {dc_e_err:.4f} e-/pixel{flag}")
 
 # ====================== COMBINED PLOTS ======================
 # Taller figure leaves room for the stats footer underneath the plots.
@@ -296,26 +358,26 @@ print(f"\nCombined analysis plot saved as: {OUTPUT_PNG}")
 plt.close()
 
 # ====================== DARK CURRENT TABLE (for FITS keyword) ======================
-# Dark current accumulated in one exposure, in electrons per pixel:
-#     DC_e(T, t) = dark_rate_ADU_per_s(T) * gain(T) * t
-# using the fitted dark rate and gain for that temperature. This is the fitted
-# thermal signal only; bias is excluded. A separate script can look up a science
-# frame's sensor temperature and exposure time here and write the value into the
-# FITS header. This script does not touch any FITS files.
+# Measured dark current accumulated in one exposure, in electrons per pixel,
+# from the frame-pair difference variance (see header for the formula). No
+# model fit of dark current vs time is used. The gain is the PTC-fit gain for
+# that temperature. A separate script can look up a science frame's sensor
+# temperature and exposure time here and write the value into the FITS header.
+# This script does not touch any FITS files.
 def temp_label_to_celsius(label):
     """'-10.00c' -> -10.0"""
     return float(label.rstrip('cC'))
 
 with open(OUTPUT_DC_TABLE, 'w', newline='') as f:
     writer = csv.writer(f)
-    writer.writerow(['sensor_temp_C', 'exposure_s', 'dark_current_e_per_pixel'])
+    writer.writerow(['sensor_temp_C', 'exposure_s', 'dark_current_e_per_pixel',
+                     'dark_current_err_e_per_pixel'])
     for temp in TEMPS:
-        rate_adu = signal_data[temp]['slope']
-        gain = variance_data[temp]['gain']
-        for t in signal_data[temp]['times']:
+        for t, dc_e, dc_e_err in measured_dc[temp]:
             writer.writerow([f"{temp_label_to_celsius(temp):.2f}",
                              f"{t:.2f}",
-                             f"{rate_adu * gain * t:.6f}"])
+                             f"{dc_e:.6f}",
+                             f"{dc_e_err:.6f}"])
 print(f"Dark current table saved as: {OUTPUT_DC_TABLE}")
 
 print(f"\nAnalysis complete for {len(TEMPS)} temperatures: {', '.join(TEMPS)}.")
